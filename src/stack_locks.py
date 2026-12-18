@@ -3,7 +3,7 @@
 from math import acos, cos, sin
 
 from shapely import constrained_delaunay_triangles
-from shapely.geometry import Polygon, box
+from shapely.geometry import Point, Polygon, box
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
@@ -26,6 +26,18 @@ PULL_SOCKET = ((0, 3.05), (3.3, 3.05), (3.68, 3.43), (4.9, 3.43), (7.9, .43))
 PULL_PRONG = (
     (0, 2.9), (.65, 2.9), (1.40, 2.3), (2.65, 2.3),
     (3.65, 3.2), (3.95, 3.2), (PULL_SNAP_TOP, 2.4),
+)
+SEPARATE_PIN = "separate-pin"
+PIN_THICKNESS = 3.2
+PIN_THROAT = 2.96  # Half-width at both ends of the joint.
+PIN_GAPS = (.10, .15, .20)
+PIN_BITES = (.30, .34, .38)
+PIN_BASE = 7.80  # Distance from the joint to either tip.
+# Use one profile in both directions. The taper follows the head while
+# leaving a short bridge across the closed end of the downward-facing hole.
+PIN_SOCKET = (
+    (0, 3.56, 2.15), (.60, PIN_THROAT, 1.75), (5.00, PIN_THROAT, 1.75),
+    (5.50, 3.46, 1.75), (5.97, 3.46, 1.75), (PIN_BASE + .15, 1.80, 1.75),
 )
 CLIP_SLOT = (4.4, 7.2)
 CLIP_DEPTH = 5.6
@@ -61,14 +73,61 @@ def outside_bounds(x, inner, outer):
     return outer_edge - inner, outer_edge - outer
 
 
-def chamfered_ring(left, front, right, back):
-    bevel = 0.24
+def chamfered_ring(left, front, right, back, bevel=.24):
     return (
         (left + bevel, front), (right - bevel, front),
         (right, front + bevel), (right, back - bevel),
         (right - bevel, back), (left + bevel, back),
         (left, back - bevel), (left, front + bevel),
     )
+
+
+def pin_sockets(centers, profile, surface, direction):
+    return [[(surface + direction * depth, chamfered_ring(x - width, y - thickness,
+                                                          x + width, y + thickness, bevel=.12))
+             for depth, width, thickness in profile] for x, y in centers]
+
+
+def separate_pin_outline(gap=PIN_GAPS[1], bite=PIN_BITES[1]):
+    if gap not in PIN_GAPS or bite not in PIN_BITES:
+        raise ValueError("Unsupported pin clearance or barb engagement")
+    waist = PIN_THROAT - gap
+    head = PIN_THROAT + bite
+    # Mirror one quadrant around both the tray seam and the pin axis.
+    quadrant = [
+        (waist, 1.55), (2.20, 2.15), (2.20, 4.55),
+        (head, 5.58), (head, 5.82), (1.65, PIN_BASE),
+    ]
+    side = [(x, -y) for x, y in reversed(quadrant)] + quadrant
+    outline = Polygon([*side, *((-x, y) for x, y in reversed(side))])
+    for sign in (-1, 1):
+        root, end = sign * 1.45, sign * (PIN_BASE + 1)
+        radius = .80
+        slot = box(-radius, min(root, end), radius, max(root, end))
+        outline = outline.difference(slot.union(Point(0, root).buffer(radius, quad_segs=6)))
+    return orient(outline, 1)
+
+
+def separate_pin_mesh(gap=PIN_GAPS[1], bite=PIN_BITES[1], *, flexible=False):
+    outline = separate_pin_outline(gap, bite)
+    if flexible:
+        # Short edges keep the preview triangulation local as the arms curve.
+        outline = outline.segmentize(.25)
+
+    def vertex(point, height):
+        return round(point[0], 5), round(point[1] + PIN_BASE, 5), height
+
+    triangles = []
+    for facet in constrained_delaunay_triangles(outline).geoms:
+        rim = list(orient(facet, 1).exterior.coords)[:-1]
+        triangles.append(tuple(vertex(point, 0) for point in reversed(rim)))
+        triangles.append(tuple(vertex(point, PIN_THICKNESS) for point in rim))
+    rim = list(outline.exterior.coords)
+    for a, b in zip(rim, rim[1:]):
+        low_a, low_b = vertex(a, 0), vertex(b, 0)
+        high_a, high_b = vertex(a, PIN_THICKNESS), vertex(b, PIN_THICKNESS)
+        triangles.extend([(low_a, low_b, high_b), (low_a, high_b, high_a)])
+    return triangles
 
 
 def front_locks(style, centers, pitch):

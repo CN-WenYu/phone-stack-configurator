@@ -7,16 +7,19 @@ try {
     .pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
   const header = new DataView(unpacked);
   const metadataLength = header.getUint32(0, true);
-  const { bearing, pitch, postWidth, postDepth, socketDepth, chargingOpening, phone, variants } = JSON.parse(
+  const { bearing, pitch, postWidth, postDepth, socketProfile,
+    pinBase, pinThickness, pinFits, chargingOpening, phone, variants } = JSON.parse(
     new TextDecoder().decode(new Uint8Array(unpacked, 4, metadataLength))
   );
+  const socketDepth = socketProfile.at(-1)[0];
   const meshBuffer = new DataView(unpacked, 4 + metadataLength);
-  const canvas = root.querySelector('canvas');
+  const canvas = root.querySelector('[data-stack-canvas]');
   const stage = root.querySelector('.stack-stage');
   const summary = root.querySelector('#stack-dimensions');
   const sideOptions = root.querySelector('[data-short-options]');
   const showPhones = root.querySelector('[data-phones]');
   const showCables = root.querySelector('[data-cables]');
+  const explode = root.querySelector('[data-explode]');
   const openArea = root.querySelector('#stack-open-area');
   const openValue = root.querySelector('#stack-open-value');
   const save = root.querySelector('[data-save-stl]');
@@ -36,38 +39,21 @@ try {
   controls.minPolarAngle = 0.002;
   controls.maxPolarAngle = Math.PI * 0.92;
 
-  function themeColor(token, fallback) {
-    const swatch = document.createElement('span');
-    swatch.style.color = 'var(' + token + ', ' + fallback + ')';
-    root.append(swatch);
-    const color = new THREE.Color(getComputedStyle(swatch).color);
-    swatch.remove();
-    return color;
-  }
+  const matteWhite = new THREE.MeshStandardMaterial({ color:0xfaf9f6, roughness:.78 });
+  const phoneMaterial = new THREE.MeshStandardMaterial({ color:0x77787c, roughness:.46 });
+  const cableMaterial = new THREE.MeshStandardMaterial({ color:0xa4a4a5, roughness:.62 });
+  const outline = new THREE.LineBasicMaterial({ color:0x333339, transparent:true, opacity:.11 });
+  const fitLights = lightStudio(THREE, renderer, scene);
 
-  const trayMaterial = new THREE.MeshStandardMaterial({ roughness:0.64 });
-  const phoneMaterial = new THREE.MeshStandardMaterial({ roughness:0.38 });
-  const cableMaterial = new THREE.MeshStandardMaterial({ roughness:0.62 });
-  const outline = new THREE.LineBasicMaterial({ transparent:true, opacity:0.23 });
-  function applyTheme() {
-    trayMaterial.color.copy(themeColor('--blue', '#527c93'))
-      .lerp(themeColor('--foreground', '#21303a'), 0.46);
-    phoneMaterial.color.copy(themeColor('--foreground', '#21303a'))
-      .lerp(themeColor('--orange', '#b36e44'), 0.32);
-    cableMaterial.color.copy(themeColor('--foreground', '#21303a'));
-    outline.color.copy(themeColor('--foreground', '#21303a'));
-    render();
+  function solid(geometry, material) {
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.castShadow = mesh.receiveShadow = true;
+    return mesh;
   }
-
-  const key = new THREE.DirectionalLight(0xffffff, 2.25);
-  key.position.set(-120, 240, 150);
-  const fill = new THREE.DirectionalLight(0xffffff, 0.8);
-  fill.position.set(150, 70, -200);
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x969eab, 1.65), key, fill);
 
   function meshGroup(geometry, material, threshold) {
     const group = new THREE.Group();
-    group.add(new THREE.Mesh(geometry, material));
+    group.add(solid(geometry, material));
     group.add(new THREE.LineSegments(new THREE.EdgesGeometry(geometry, threshold), outline));
     return group;
   }
@@ -109,7 +95,7 @@ try {
     const axes = [
       resizeAxis(template.across, postWidth, size.across - template.across, template.rearOpening ? chargingOpening : 0),
       resizeAxis(template.depth, postDepth, size.depth - template.depth, chargingOpening),
-      Math.abs(size.pitch - pitch) < 1e-5 ? [] : [[socketDepth, pitch, size.pitch - pitch]],
+      Math.abs(size.pitch - pitch) < 1e-5 ? [] : [[socketDepth, pitch - socketDepth, size.pitch - pitch]],
     ];
     if (axes.every(segments => segments.length === 0)) return mesh;
     const vertices = [];
@@ -188,7 +174,50 @@ try {
     return faces;
   }
 
-  function phoneGeometry(across, insertion) {
+  const gap = root.querySelector('[data-pin-gap]');
+  const bite = root.querySelector('[data-pin-bite]');
+  for (const value of new Set(pinFits.map(fit => fit.gap))) {
+    gap.add(new Option(value.toFixed(2), value));
+  }
+  for (const value of new Set(pinFits.map(fit => fit.bite))) {
+    bite.add(new Option(value.toFixed(2), value));
+  }
+  gap.selectedIndex = bite.selectedIndex = 1;
+  function pinGeometry(mesh) {
+    return trayGeometry({ across:0 }, mesh)
+      .rotateX(Math.PI / 2).translate(0, -pinBase, -pinThickness / 2);
+  }
+  function selectedPin() {
+    const fit = pinFits.find(item => item.gap === Number(gap.value) && item.bite === Number(bite.value));
+    const mesh = readMesh(fit.static);
+    return { mesh, body:pinGeometry(mesh), movingPin:pinGeometry(readMesh(fit.moving)),
+      flex:createPinFlex(fit.profile, socketProfile) };
+  }
+  let { mesh:pinMesh, body, movingPin, flex } = selectedPin();
+  const pin = meshGroup(body, matteWhite, 28);
+  pin.children[1].material = new THREE.LineBasicMaterial({ color:0x303136, transparent:true, opacity:.32 });
+  root.querySelector('[data-pin-details]').hidden = false;
+  const renderPin = mountPinModel(root, { THREE, OrbitControls, pin });
+  const setSection = mountPinAssembly(root, { postWidth, pinBase, flex, socketProfile });
+  const stackDemo = mountStackDemo(root, { THREE, OrbitControls, pinBase, movingPin, flex, bearing });
+  function changePin() {
+    const next = selectedPin();
+    pinMesh = next.mesh;
+    // Static clones in every tray and the detail view share these geometries.
+    body.dispose();
+    body.copy(next.body);
+    const edges = pin.children[1].geometry;
+    edges.dispose();
+    edges.copy(new THREE.EdgesGeometry(body, 28));
+    setSection(next.flex);
+    stackDemo.setPin(next.movingPin, next.flex);
+    renderPin();
+    render();
+  }
+  gap.addEventListener('change', changePin);
+  bite.addEventListener('change', changePin);
+
+  function phoneGeometry(across, insertion, thickness = phone.thickness) {
     const radius = 6;
     const half = across / 2;
     const shape = new THREE.Shape()
@@ -200,7 +229,7 @@ try {
       .quadraticCurveTo(-half, insertion, -half, insertion - radius)
       .lineTo(-half, radius).quadraticCurveTo(-half, 0, -half + radius, 0);
     const geometry = new THREE.ExtrudeGeometry(shape, {
-      depth:phone.thickness, bevelEnabled:false, curveSegments:6
+      depth:thickness, bevelEnabled:false, curveSegments:6
     });
     geometry.rotateX(-Math.PI / 2);
     return geometry;
@@ -211,9 +240,9 @@ try {
     .rotateX(Math.PI / 2);
   function chargingCable(x, y, z, angle) {
     const cable = new THREE.Group();
-    const plug = new THREE.Mesh(plugGeometry, cableMaterial);
+    const plug = solid(plugGeometry, cableMaterial);
     plug.position.z = 9.5;
-    const wire = new THREE.Mesh(wireGeometry, cableMaterial);
+    const wire = solid(wireGeometry, cableMaterial);
     wire.position.z = 36.5;
     cable.add(plug, wire);
     cable.position.set(x, y, z);
@@ -221,16 +250,20 @@ try {
     return cable;
   }
 
+  const screenMaterial = new THREE.MeshStandardMaterial({ color:0x3a3b40, roughness:.35 });
   const assemblies = {};
   for (const [name, variant] of Object.entries(variants)) {
     const trays = new THREE.Group();
+    const pins = new THREE.Group();
     const phones = new THREE.Group();
     const cables = new THREE.Group();
     const assembly = new THREE.Group();
-    const mobile = meshGroup(phoneGeometry(
-      name === 'long' ? phone.length : phone.width,
-      name === 'long' ? phone.width : phone.length
-    ), phoneMaterial, 50);
+    const phoneAcross = name === 'long' ? phone.length : phone.width;
+    const phoneTravel = name === 'long' ? phone.width : phone.length;
+    const mobile = meshGroup(phoneGeometry(phoneAcross, phoneTravel), phoneMaterial, 50);
+    const screen = solid(phoneGeometry(phoneAcross - 4, phoneTravel - 4, .02), screenMaterial);
+    screen.position.set(0, phone.thickness, -2);
+    mobile.add(screen);
     for (let layer = 0; layer < 2; layer++) {
       const handset = mobile.clone();
       handset.position.set(0, bearing + layer * pitch + 0.02,
@@ -250,9 +283,9 @@ try {
         chargingCable(0, socketHeight + pitch, phone.length - variant.insertion, 0)
       );
     }
-    assembly.add(trays, phones, cables);
+    assembly.add(trays, pins, phones, cables);
     scene.add(assembly);
-    assemblies[name] = { assembly, phones, trays, cables };
+    assemblies[name] = { assembly, phones, trays, pins, cables };
   }
 
   function setTray(assembly, template, size, offset) {
@@ -264,23 +297,29 @@ try {
     }
     assembly.meshKey = meshKey;
     assembly.mesh = resizeMesh(readMesh(offset), template, size);
-    const tray = meshGroup(trayGeometry(size, assembly.mesh), trayMaterial, 28);
+    const tray = meshGroup(trayGeometry(size, assembly.mesh), matteWhite, 28);
     for (let layer = 0; layer < 3; layer++) {
-      const shelf = tray.clone();
-      shelf.position.y = layer * size.pitch;
-      assembly.trays.add(shelf);
+      assembly.trays.add(tray.clone());
+    }
+    assembly.pins.clear();
+    const edge = (size.across - postWidth) / 2;
+    for (let seam = 0; seam < 2; seam++) {
+      for (const x of [-edge, edge]) {
+        for (const z of [-postDepth / 2, -size.depth + postDepth / 2]) {
+          const connector = pin.clone();
+          connector.position.set(x, 0, z);
+          assembly.pins.add(connector);
+        }
+      }
     }
     const phoneEnd = template.rearOpening ? size.insertion
       : Math.min(size.insertion, (size.depth + phone.width) / 2);
     for (const accessories of [assembly.phones, assembly.cables]) {
       accessories.position.z = template.insertion - phoneEnd;
-      accessories.children[1].position.y += size.pitch - (assembly.accessoryPitch ?? pitch);
     }
-    assembly.accessoryPitch = size.pitch;
   }
 
-  function downloadMesh() {
-    const { vertices, triangles } = active.mesh;
+  function downloadMesh({ vertices, triangles }, filename) {
     const file = new ArrayBuffer(84 + 50 * triangles.length / 3);
     const data = new DataView(file);
     data.setUint32(80, triangles.length / 3, true);
@@ -301,7 +340,7 @@ try {
     const url = URL.createObjectURL(new Blob([file], { type:'model/stl' }));
     const link = document.createElement('a');
     link.href = url;
-    link.download = ['phone-stack', root.dataset.variant, root.dataset.pattern, openArea.value, ...active.external].join('-') + '.stl';
+    link.download = filename;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
@@ -312,7 +351,7 @@ try {
   let view = 'iso';
   const fmt = number => Number(number.toFixed(3));
   const views = {
-    iso: () => direction === 'long' ? [0.58, 0.80, 1] : [1, 0.82, 0.77],
+    iso: () => direction === 'long' ? [0.54, 0.65, 1] : [1, 0.82, 0.77],
     top: () => [0, 1, 0.002],
     opening: () => [0, 0.085, 1],
   };
@@ -320,7 +359,7 @@ try {
   function render() { renderer.render(scene, camera); }
 
   function resize(fit = false) {
-    const width = stage.clientWidth, height = stage.clientHeight;
+    const width = canvas.clientWidth, height = canvas.clientHeight;
     if (!width || !height || !active) return;
     renderer.setSize(width, height, false);
     const aspect = width / height;
@@ -343,7 +382,7 @@ try {
       extent.x = Math.max(extent.x,Math.abs(corner.x));
       extent.y = Math.max(extent.y,Math.abs(corner.y));
     }
-    const heightLimit = Math.max(extent.y, extent.x / aspect, 42) * 1.18;
+    const heightLimit = Math.max(extent.y, extent.x / aspect, 42) * 1.14;
     camera.left = -heightLimit * aspect;
     camera.right = heightLimit * aspect;
     camera.top = heightLimit;
@@ -384,7 +423,7 @@ try {
     const size = {
       across:external[direction === 'long' ? 0 : 1],
       depth:external[direction === 'long' ? 1 : 0],
-      pitch:external[2] - (variant.height - pitch),
+      pitch:external[2],
     };
     size.insertion = size.depth - (variant.depth - variant.insertion);
     active.external = external;
@@ -399,6 +438,15 @@ try {
     showCables.disabled = !active.phones.visible;
     active.cables.visible = active.phones.visible && showCables.checked;
     setTray(active, variant, size, variant.patterns[pattern][openArea.value]);
+    fitLights(size);
+    stackDemo.update(active, size, variant, name, phoneTravel, fits);
+    const spacing = size.pitch + (explode.checked ? 13 : 0);
+    active.trays.children.forEach((tray, layer) => { tray.position.y = layer * spacing; });
+    active.pins.children.forEach((pin, index) => { pin.position.y = size.pitch + Math.floor(index / 4) * spacing; });
+    for (const accessories of [active.phones, active.cables]) {
+      accessories.children[1].position.y += spacing - (active.accessoryPitch ?? pitch);
+    }
+    active.accessoryPitch = spacing;
     openValue.value = active.mesh.percent + '%';
     openArea.setAttribute('aria-valuetext', openValue.value);
     const inside = direction === 'long' ? [usableAcross, size.insertion] : [size.insertion, usableAcross];
@@ -410,7 +458,8 @@ try {
       ? '示例手机外悬 ' + fmt(overhang) + ' mm'
       : '当前尺寸放不下示例手机（' + [phone.length, phone.width, phone.thickness].join(' × ') + ' mm）。';
     canvas.setAttribute('aria-label', variant.label +
-      '，沿' + (direction === 'long' ? '长' : '短') + '边取机。三层模型，顶层镂空可见。');
+      '，沿' + (direction === 'long' ? '长' : '短') + '边取机。' +
+      (explode.checked ? '三层已展开，可见八个卡销。' : '三层已扣合，顶层镂空可见。'));
     root.dataset.variant = name;
     root.dataset.pattern = pattern;
     resize(fit);
@@ -455,7 +504,12 @@ try {
     update(true, true);
   });
   root.querySelector('[data-export]').hidden = !root.hasAttribute('data-standalone');
-  save.addEventListener('click', downloadMesh);
+  save.addEventListener('click', () => {
+    const name = ['phone-stack', root.dataset.variant, root.dataset.pattern, openArea.value, ...active.external];
+    downloadMesh(active.mesh, name.join('-') + '.stl');
+  });
+  root.querySelector('[data-save-pin]').addEventListener('click', () => downloadMesh(pinMesh,
+    `phone-stack-pin-gap${gap.value}-bite${bite.value}.stl`));
   for (const button of viewButtons) {
     button.addEventListener('click', () => {
       view = button.dataset.view;
@@ -468,10 +522,6 @@ try {
     });
   }
   new ResizeObserver(() => resize()).observe(stage);
-  new MutationObserver(applyTheme).observe(document.documentElement, {
-    attributes:true, attributeFilter:['class','style','data-theme']
-  });
-  applyTheme();
   update();
   status.hidden = true;
   root.dataset.ready = 'true';

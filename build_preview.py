@@ -23,7 +23,8 @@ def main():
     license_text = read("vendor/three-LICENSE.txt")
     sources = {
         "<!-- VENDOR_SCRIPT -->": f"/*\n{license_text.rstrip()}\n*/\n{vendor}",
-        "<!-- PREVIEW_SCRIPT -->": read("src/preview.js"),
+        "<!-- PREVIEW_SCRIPT -->": "\n".join(read(f"src/{name}.js")
+                                            for name in ("studio", "pin-flex", "pin-preview", "stack-demo", "preview")),
     }
     for marker, source in sources.items():
         if template.count(marker) != 1:

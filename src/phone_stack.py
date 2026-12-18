@@ -18,8 +18,9 @@ from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
 from stack_locks import (
-    PULL_SNAP, PULL_SNAP_TOP, PULL_SOCKET, SIDE_WIDTH, SNAP_BARBS,
-    front_locks, lock_pockets, pull_snap_prongs, shape_receiver_roof,
+    PIN_BASE, PIN_BITES, PIN_GAPS, PIN_SOCKET, PIN_THICKNESS, PULL_SNAP, PULL_SOCKET,
+    SEPARATE_PIN, SIDE_WIDTH, SNAP_BARBS, front_locks, lock_pockets, pin_sockets,
+    pull_snap_prongs, separate_pin_mesh, separate_pin_outline, shape_receiver_roof,
 )
 
 
@@ -142,7 +143,8 @@ def perforate(panel, posts, pattern, open_area):
 
 
 def tray_mesh(slot_across, slot_in, finger_width, long_entry,
-              pattern="honeycomb", open_area=DEFAULT_OPEN_AREA, *, lock=PULL_SNAP, front_corner=False):
+              pattern="honeycomb", open_area=DEFAULT_OPEN_AREA, *, lock=SEPARATE_PIN,
+              front_corner=False, trial_frame=False):
     length = round(slot_across + 2 * SIDE_WIDTH, 3)
     depth = slot_in + BACK_WIDTH
     half = length / 2
@@ -159,7 +161,6 @@ def tray_mesh(slot_across, slot_in, finger_width, long_entry,
     ], (length, 0), (length, depth), (0, depth)])
     deck = box(SIDE_RAIL_INSET, 0, length - SIDE_RAIL_INSET, depth)
     panel = outline.intersection(deck.union(posts))
-    base = perforate(panel, posts, pattern, open_area)
     low = (depth - CHARGING_OPENING) / 2
     high = depth - low
     stops = unary_union([
@@ -172,6 +173,11 @@ def tray_mesh(slot_across, slot_in, finger_width, long_entry,
         opening_half = CHARGING_OPENING / 2
         stops = stops.difference(box(half - opening_half, depth - OUTER_RIB - 1,
                                      half + opening_half, depth + 1))
+    if trial_frame:
+        rim = panel.boundary.buffer(OUTER_RIB, join_style="mitre")
+        base = panel.intersection(unary_union([posts, stops, rim]))
+    else:
+        base = perforate(panel, posts, pattern, open_area)
     rails = base.intersection(unary_union([posts, stops]))
     centers = [((x0 + x1) / 2, (y0 + y1) / 2)
                for x0, x1 in sides for y0, y1 in ends]
@@ -180,7 +186,12 @@ def tray_mesh(slot_across, slot_in, finger_width, long_entry,
         base, rails, posts = (shape.intersection(corner) for shape in (base, rails, posts))
         centers = centers[:1]
     front_centers = [(x, y) for x, y in centers if y < POST_DEPTH]
-    if lock == PULL_SNAP:
+    anchors = []
+    if lock == SEPARATE_PIN:
+        sockets = pin_sockets(centers, PIN_SOCKET, 0, 1)
+        anchors = pin_sockets(centers, PIN_SOCKET, PITCH, -1)
+        pins, latches = [], []
+    elif lock == PULL_SNAP:
         sockets = [[(z, circular_section(x, y, radius, 24)) for z, radius in PULL_SOCKET]
                    for x, y in centers]
         pins = pull_snap_prongs(centers, PITCH)
@@ -204,7 +215,7 @@ def tray_mesh(slot_across, slot_in, finger_width, long_entry,
     faces = [
         (slabs[0][0].difference(unary_union([Polygon(profile[0][1]) for profile in sockets])), 0, False),
         (slabs[-1][0].difference(unary_union(
-            [Polygon(profile[0][1]) for profile in pins])), PITCH, True),
+            [Polygon(profile[0][1]) for profile in pins + anchors])), PITCH, True),
     ]
     for (under, _, z), (over, _, _) in zip(slabs, slabs[1:]):
         if not under.equals(over):
@@ -214,7 +225,8 @@ def tray_mesh(slot_across, slot_in, finger_width, long_entry,
                 (over.difference(under), z, False),
             ])
     connector_faces = [(Polygon(profile[-1][1]), profile[-1][0], False) for profile in sockets]
-    connector_faces.extend((Polygon(profile[-1][1]), profile[-1][0], True) for profile in pins + latches)
+    connector_faces.extend((Polygon(profile[-1][1]), profile[-1][0], True)
+                           for profile in pins + latches + anchors)
 
     # Adjacent surfaces must share boundary vertices where a rail meets a post.
     boundary_points = {
@@ -244,7 +256,8 @@ def tray_mesh(slot_across, slot_in, finger_width, long_entry,
             yield a, upper[j], upper[i]
 
     triangles = []
-    cap_faces = [(shape, z, upward, lock != PULL_SNAP) for shape, z, upward in connector_faces]
+    cap_faces = [(shape, z, upward, lock not in (PULL_SNAP, SEPARATE_PIN))
+                 for shape, z, upward in connector_faces]
     tray_faces = [(shape, z, upward, True) for shape, z, upward in faces]
     for shape, z, upward, split_boundary in tray_faces + cap_faces:
         for polygon in polygons(shape):
@@ -257,7 +270,7 @@ def tray_mesh(slot_across, slot_in, finger_width, long_entry,
         for ring in rings(shape):
             rim = split_edges(ring)
             triangles.extend(join(at_height(rim, low), at_height(rim, high)))
-    for profiles, inward in ((sockets, True), (pins + latches, False)):
+    for profiles, inward in ((sockets, True), (pins + latches + anchors, False)):
         for profile in profiles:
             sections = [at_height(ring[::-1] if inward else ring, z) for z, ring in profile]
             for low, high in zip(sections, sections[1:]):
@@ -348,7 +361,8 @@ def write_3mf_plate(path, parts):
             face = indices[offset:offset + 3]
             ET.SubElement(facets, "triangle", {f"v{i}": str(v) for i, v in enumerate(face, 1)})
         for x, y in placements:
-            ET.SubElement(build, "item", objectid=object_id, transform=f"1 0 0 0 1 0 0 0 1 {x} {y} 0")
+            # Leave clearance for the skirt and the printer's bed-edge exclusion zones.
+            ET.SubElement(build, "item", objectid=object_id, transform=f"1 0 0 0 1 0 0 0 1 {x + 20} {y + 20} 0")
     with ZipFile(path, "w", ZIP_DEFLATED) as archive:
         archive.writestr("3D/3dmodel.model", ET.tostring(model, encoding="utf-8"))
         archive.writestr("[Content_Types].xml",
@@ -389,16 +403,28 @@ def pack_preview_mesh(triangles, percent):
 
 def write_preview_data(path):
     data = {"bearing": BEARING_HEIGHT, "pitch": PITCH, "postWidth": SIDE_WIDTH,
-            "postDepth": POST_DEPTH, "socketDepth": PULL_SOCKET[-1][0],
+            "postDepth": POST_DEPTH, "socketProfile": PIN_SOCKET,
+            "pinBase": PIN_BASE, "pinThickness": PIN_THICKNESS, "pinFits": [],
             "chargingOpening": CHARGING_OPENING,
             "phone": {"length": PHONE_LENGTH, "width": PHONE_WIDTH, "thickness": PHONE_THICKNESS},
             "variants": {}}
     designs = [("long", "横向长边取机"), ("full", "侧向全收纳"), ("overhang", "侧向外悬三分之一")]
     meshes = bytearray()
+    for gap in PIN_GAPS:
+        for bite in PIN_BITES:
+            outline = separate_pin_outline(gap, bite)
+            fit = {"gap": gap, "bite": bite,
+                   "profile": [(round(x, 5), round(y, 5)) for x, y in outline.exterior.coords[:-1]]}
+            for key, flexible in (("static", False), ("moving", True)):
+                mesh = separate_pin_mesh(gap, bite, flexible=flexible)
+                check_mesh(mesh, report=False)
+                fit[key] = len(meshes)
+                meshes.extend(pack_preview_mesh(mesh, 0))
+            data["pinFits"].append(fit)
     for (key, label), dims in zip(designs, OPEN_VARIANTS.values()):
         width, insertion, *_ = dims
         variant = {"label": label, "across": round(width + 2 * SIDE_WIDTH, 3),
-                   "depth": insertion + BACK_WIDTH, "height": round(PITCH + PULL_SNAP_TOP, 2),
+                   "depth": insertion + BACK_WIDTH, "height": round(PITCH, 2),
                    "insertion": insertion, "rearOpening": not dims[-1], "patterns": {}}
         for pattern in PATTERNS:
             variants = {}
@@ -422,6 +448,23 @@ def write_preview_data(path):
     path.write_text(output)
 
 
+def write_trial_plates(folder, pin):
+    dimensions = next(iter(OPEN_VARIANTS.values()))
+    corner, _ = tray_mesh(*dimensions, front_corner=True)
+    frame, _ = tray_mesh(*dimensions, trial_frame=True)
+    check_mesh(corner, report=False)
+    check_mesh(frame, report=False)
+    write_3mf_plate(folder / "phone-stack-corner-trial.3mf", [
+        ("Corner coupon", corner, ((0, 0), (13, 0))),
+        ("Flat spring pin", pin, ((5, 17), (16, 17))),
+    ])
+    depth = dimensions[1] + BACK_WIDTH
+    write_3mf_plate(folder / "phone-stack-frame-trial.3mf", [
+        ("Stacking frame", frame, ((0, 0), (0, depth + 5))),
+        ("Flat spring pin", pin, tuple((6 + 12 * i, 2 * depth + 10) for i in range(4))),
+    ])
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--pattern", choices=PATTERNS, default="honeycomb")
@@ -431,11 +474,19 @@ if __name__ == "__main__":
     args = parser.parse_args()
     folder = args.output_dir
     folder.mkdir(parents=True, exist_ok=True)
+    pin = separate_pin_mesh()
+    check_mesh(pin, report=False)
+    write_stl(folder / "phone-stack-pin.stl", pin)
+    write_trial_plates(folder, pin)
     for name, dimensions in OPEN_VARIANTS.items():
         mesh, percentage = tray_mesh(*dimensions, args.pattern, args.open_area)
         print(f"{name}: {percentage}% open area")
         check_mesh(mesh)
         write_stl(folder / f"{name}.stl", mesh)
-        write_3mf(folder / f"{name}.3mf", mesh)
+        depth = dimensions[1] + BACK_WIDTH
+        write_3mf_plate(folder / f"{name}.3mf", [
+            ("Stackable phone tray", mesh, ((0, 0),)),
+            ("Flat spring pin", pin, tuple((6 + 12 * i, depth + 5) for i in range(4))),
+        ])
     if args.preview:
         write_preview_data(args.preview)
